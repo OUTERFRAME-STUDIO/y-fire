@@ -136,6 +136,8 @@ export const Uint8ArrayToBase64 = (buffer) => __awaiter(void 0, void 0, void 0, 
     const base64url = yield new Promise((r) => {
         const reader = new FileReader();
         reader.onload = () => r(reader.result);
+        // Yjs updates live on plain ArrayBuffers; TS 5.7+ types a bare
+        // Uint8Array as ArrayBufferLike, which BlobPart no longer accepts.
         reader.readAsDataURL(new Blob([buffer]));
     });
     // remove the `data:...;base64,` part from the start
@@ -195,7 +197,8 @@ export const decryptData = (message, key) => __awaiter(void 0, void 0, void 0, f
         const cipher = decoding.readVarUint8Array(dataDecoder);
         const decrypted = yield crypto.subtle.decrypt({
             name: "AES-GCM",
-            iv,
+            // Subarrays of the message, which lives on a plain ArrayBuffer.
+            iv: iv,
         }, key, cipher);
         // console.log("Decrypted", decrypted);
         const decoder = new TextDecoder();

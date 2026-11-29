@@ -165,8 +165,8 @@ export function appendUpdate(db, documentPath, payload) {
         return addDoc(col, Object.assign(Object.assign({ update: Bytes.fromUint8Array(payload.update), seq: payload.seq, epoch: payload.epoch }, (payload.clientId ? { clientId: payload.clientId } : {})), { createdAt: serverTimestamp() }));
     });
 }
-export function listUpdates(db, documentPath, epochField = DEFAULT_EPOCH_FIELD) {
-    return __awaiter(this, void 0, void 0, function* () {
+export function listUpdates(db_1, documentPath_1) {
+    return __awaiter(this, arguments, void 0, function* (db, documentPath, epochField = DEFAULT_EPOCH_FIELD) {
         const shard = yield getDoc(doc(db, documentPath));
         const shardData = shard.exists()
             ? shard.data()
@@ -227,8 +227,8 @@ export function stampSnapshotMeta(opts) {
     });
 }
 export function writeSnapshot(opts) {
-    var _a;
     return __awaiter(this, void 0, void 0, function* () {
+        var _a;
         const epochField = (_a = opts.epochField) !== null && _a !== void 0 ? _a : DEFAULT_EPOCH_FIELD;
         const ref = doc(opts.db, opts.documentPath);
         let outcome = "written";
@@ -279,8 +279,8 @@ export function writeSnapshot(opts) {
     });
 }
 export function foldUpdates(opts) {
-    var _a;
     return __awaiter(this, void 0, void 0, function* () {
+        var _a;
         const epochField = (_a = opts.epochField) !== null && _a !== void 0 ? _a : DEFAULT_EPOCH_FIELD;
         if (opts.listed.length === 0 && !opts.force)
             return { status: "empty" };
@@ -319,8 +319,8 @@ export function foldUpdates(opts) {
     });
 }
 function foldUpdatesWithStore(opts, ref, snapshotStore, epochField) {
-    var _a;
     return __awaiter(this, void 0, void 0, function* () {
+        var _a;
         let remoteMeta = readSnapshotMeta(undefined);
         yield runTransaction(opts.db, (tx) => __awaiter(this, void 0, void 0, function* () {
             const snap = yield tx.get(ref);
