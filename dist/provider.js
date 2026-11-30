@@ -148,11 +148,11 @@ export class FireProvider extends ObservableV2 {
         });
     }
     ;
-    kill(keepReadOnly = false) {
+    kill() {
         const _super = Object.create(null, {
             destroy: { get: () => super.destroy }
         });
-        return __awaiter(this, void 0, void 0, function* () {
+        return __awaiter(this, arguments, void 0, function* (keepReadOnly = false) {
             try {
                 yield this.flushSaveToLocal();
             }
@@ -328,7 +328,7 @@ export class FireProvider extends ObservableV2 {
             }
         });
         this.saveToLocal = () => __awaiter(this, void 0, void 0, function* () {
-            var _b;
+            var _a;
             const hadLocalEdit = this.localEditUnsaved;
             this.localSaveDirty = false;
             this.localEditUnsaved = false;
@@ -338,7 +338,7 @@ export class FireProvider extends ObservableV2 {
                 this.lastLocalEncodeMs = Date.now() - startedAt;
                 this.reportWork("local-encode", this.lastLocalEncodeMs, currentDoc);
                 yield this.persistenceAdapter.setLocal(this.documentPath, currentDoc);
-                yield this.persistenceAdapter.setLocal(persistenceMetaKey(this.documentPath), encodeEpochMeta((_b = this.hydratedEpoch) !== null && _b !== void 0 ? _b : 0));
+                yield this.persistenceAdapter.setLocal(persistenceMetaKey(this.documentPath), encodeEpochMeta((_a = this.hydratedEpoch) !== null && _a !== void 0 ? _a : 0));
             }
             catch (e) {
                 this.localSaveDirty = true;
@@ -385,7 +385,7 @@ export class FireProvider extends ObservableV2 {
          * second full-doc encode of an unchanged doc is pure main-thread cost
          * (DEV-358). `localEditsOnly` skips content that is only remote updates.
          */
-        this.flushSaveToLocal = (options = {}) => __awaiter(this, void 0, void 0, function* () {
+        this.flushSaveToLocal = (...args_1) => __awaiter(this, [...args_1], void 0, function* (options = {}) {
             if (this.persistenceMode === "none") {
                 this.clearLocalPersistTimer();
                 return;
@@ -666,9 +666,9 @@ export class FireProvider extends ObservableV2 {
             }
         };
         this.handleDocSnapshot = (snap) => __awaiter(this, void 0, void 0, function* () {
-            var _c;
+            var _a;
             const hydrateGen = ++this.snapshotHydrateGen;
-            const fromCache = ((_c = snap.metadata) === null || _c === void 0 ? void 0 : _c.fromCache) === true;
+            const fromCache = ((_a = snap.metadata) === null || _a === void 0 ? void 0 : _a.fromCache) === true;
             this.lastSnapshotFromCache = fromCache;
             if (snap.exists()) {
                 const data = snap.data();
@@ -745,7 +745,7 @@ export class FireProvider extends ObservableV2 {
          * (retry scheduled) or a newer snapshot superseded this one.
          */
         this.applyRemoteSnapshot = (meta, hydrateGen) => __awaiter(this, void 0, void 0, function* () {
-            var _d;
+            var _a;
             if (this.snapshotStore) {
                 let stored = snapshotMetaFromFields(meta);
                 let defaultBytes;
@@ -806,7 +806,7 @@ export class FireProvider extends ObservableV2 {
                 this.clearFoldBackoff();
                 this.firebaseDataLastUpdatedAt = new Date().getTime();
                 this.applySnapshotBytes(bytes);
-                const appliedSv = (_d = meta.snapshotSV) !== null && _d !== void 0 ? _d : stateVectorFromUpdate(bytes);
+                const appliedSv = (_a = meta.snapshotSV) !== null && _a !== void 0 ? _a : stateVectorFromUpdate(bytes);
                 this.lastPersistedSV = mergeStateVectors(this.lastPersistedSV, appliedSv);
                 this.applyInlineContent(inlineMeta, true);
                 if (defaultBytes) {
