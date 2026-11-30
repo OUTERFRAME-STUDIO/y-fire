@@ -32,11 +32,12 @@
   "devDependencies": {
     "@firebase/app": "^0.14.13",
     "@firebase/firestore": "^4.20.0",
+    "@types/node": "^22.20.7",
     "@types/simple-peer": "^9.11.9",
     "@vitest/coverage-v8": "^5.1.2",
     "firebase": "^12.19.0",
     "jsdom": "^25.0.1",
-    "typescript": "^5.9.3",
+    "typescript": "^7.0.2",
     "vite": "^7.3.8",
     "vitest": "^5.1.2",
     "y-protocols": "^1.0.7",
