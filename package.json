@@ -30,12 +30,12 @@
   },
   "homepage": "https://github.com/podraven/y-fire#readme",
   "devDependencies": {
-    "@firebase/app": "^0.14.13",
+    "@firebase/app": "^0.16.7",
     "@firebase/firestore": "^4.20.0",
     "@types/node": "^22.20.7",
     "@types/simple-peer": "^9.11.9",
     "@vitest/coverage-v8": "^5.1.2",
-    "firebase": "^12.19.0",
+    "firebase": "^13.4.0",
     "jsdom": "^25.0.1",
     "typescript": "^7.0.2",
     "vite": "^7.3.8",
@@ -48,7 +48,7 @@
     "simple-peer-light": "^9.10.0"
   },
   "peerDependencies": {
-    "firebase": "^12.9.0",
+    "firebase": "^12.9.0 || ^13.0.0",
     "y-protocols": "^1.0.7",
     "yjs": "^13.6.29"
   }
