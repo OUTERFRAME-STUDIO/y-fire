@@ -8,10 +8,14 @@
     "declaration": true,
     "emitDeclarationOnly": false,
     "outDir": "dist",
+    "rootDir": "src",
+    // TypeScript 6+ no longer loads every @types package by default.
+    "types": ["node", "simple-peer"],
     "declarationMap": true,
     "strict": false,
     "esModuleInterop": true,
-    "moduleResolution":"Node",
+    "module": "ES2015",
+    "moduleResolution": "bundler",
     "target": "ES6"
   },
 }
