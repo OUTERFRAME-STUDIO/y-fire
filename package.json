@@ -51,5 +51,8 @@
     "firebase": "^12.9.0 || ^13.0.0",
     "y-protocols": "^1.0.7",
     "yjs": "^13.6.29"
+  },
+  "overrides": {
+    "@grpc/grpc-js": "1.14.7"
   }
 }
