@@ -36,7 +36,7 @@
     "@types/simple-peer": "^9.11.9",
     "@vitest/coverage-v8": "^5.1.2",
     "firebase": "^13.4.0",
-    "jsdom": "^25.0.1",
+    "jsdom": "^31.0.1",
     "typescript": "^7.0.2",
     "vite": "^7.3.8",
     "vitest": "^5.1.2",
