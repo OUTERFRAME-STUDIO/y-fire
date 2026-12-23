@@ -728,6 +728,16 @@ export class FireProvider extends ObservableV2 {
                     }
                 }
                 else {
+                    // The store can hold an object no shard doc points to: a first write
+                    // uploads the object, then commits the doc, and a tab closed in
+                    // between leaves only the object (DEV-1084). Look for it here, or
+                    // every later first write conflicts with it and never saves.
+                    if (this.snapshotStore) {
+                        const applied = yield this.applyRemoteSnapshot(readSnapshotMeta(undefined, this.epochField), hydrateGen);
+                        if (!applied)
+                            return;
+                        this.hydrateRetryAttempt = 0;
+                    }
                     this.latestObservedEpoch = 0;
                     this.hydratedEpoch = 0;
                     this.replayObservedUpdates();

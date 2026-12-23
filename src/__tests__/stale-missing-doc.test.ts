@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import * as Y from "yjs";
 import {
+  addDocCalls,
   emitSnapshot,
   emitUpdatesSnapshot,
   firestoreDocs,
@@ -235,5 +236,113 @@ describe("stale cached 'missing' shard doc (DEV-421)", () => {
 
     expect(vi.mocked(runTransaction).mock.calls.length).toBe(before);
     expect(provider.serverReady).toBe(false);
+  });
+});
+
+/**
+ * DEV-1084: a first write uploads the Storage object, then commits the shard
+ * doc. A tab closed in between leaves an object no doc points to, and the
+ * store refuses to overwrite an object it never read.
+ */
+describe("Storage object left without a shard doc (DEV-1084)", () => {
+  const OBJECT_PATH = "snap/0";
+  let provider: FireProvider | undefined;
+
+  function strictStore(object?: Uint8Array) {
+    let stored = object;
+    let seen = false;
+    const write = vi.fn(async (bytes: Uint8Array) => {
+      if (stored && !seen) throw new Error("snapshot generation conflict");
+      stored = bytes;
+      seen = true;
+      return { path: OBJECT_PATH };
+    });
+    const readDefault = vi.fn(async () => {
+      if (!stored) return null;
+      seen = true;
+      return { bytes: stored, meta: { path: OBJECT_PATH } };
+    });
+    const store: SnapshotStore = {
+      read: vi.fn(async () => stored as Uint8Array),
+      write,
+      readDefault,
+      inlineContent: "merge",
+    };
+    return { store, write, readDefault };
+  }
+
+  beforeEach(() => {
+    vi.spyOn(console, "log").mockImplementation(() => {});
+    provider = undefined;
+  });
+
+  afterEach(async () => {
+    await whenTabFoldsIdle();
+    if (provider) await provider.kill();
+    vi.mocked(console.log).mockRestore();
+  });
+
+  it("adopts the object, creates the doc and saves the next edit as a delta", async () => {
+    const { store, write, readDefault } = strictStore(baseAndUpdate().snapshot);
+    const created = await createTestProvider({ snapshotStore: store });
+    provider = created.provider;
+    const onSaveError = vi.fn();
+    provider.onSaveError = onSaveError;
+
+    await emitServerMissing(TEST_PATH);
+    await flushAll();
+
+    expect(readDefault).toHaveBeenCalledWith({ epoch: 0 });
+    expect(created.ydoc.getText("t").toString()).toBe("base");
+    expect(provider.serverReady).toBe(true);
+    expect(firestoreDocs.get(TEST_PATH)?.[CONTENT_STORAGE_PATH_FIELD]).toBe(
+      OBJECT_PATH,
+    );
+
+    const updatesBefore = addDocCalls.length;
+    created.ydoc.getText("t").insert(4, "!");
+    await provider.saveToFirestore();
+
+    expect(onSaveError).not.toHaveBeenCalled();
+    expect(write).not.toHaveBeenCalled();
+    expect(addDocCalls.length).toBe(updatesBefore + 1);
+  });
+
+  it("still saves an edit made before the object was found", async () => {
+    const { store, write } = strictStore(baseAndUpdate().snapshot);
+    const created = await createTestProvider({ snapshotStore: store });
+    provider = created.provider;
+    const onSaveError = vi.fn();
+    provider.onSaveError = onSaveError;
+    created.ydoc.getMap("m").set("local", true);
+
+    await emitServerMissing(TEST_PATH);
+    await flushAll();
+    const updatesBefore = addDocCalls.length;
+    await provider.saveToFirestore();
+
+    expect(onSaveError).not.toHaveBeenCalled();
+    expect(write).not.toHaveBeenCalled();
+    expect(addDocCalls.length).toBe(updatesBefore + 1);
+    expect(created.ydoc.getText("t").toString()).toBe("base");
+    expect(created.ydoc.getMap("m").get("local")).toBe(true);
+  });
+
+  it("keeps the first write when no object exists", async () => {
+    const { store, write, readDefault } = strictStore();
+    const created = await createTestProvider({ snapshotStore: store });
+    provider = created.provider;
+
+    await emitServerMissing(TEST_PATH);
+    await flushAll();
+    expect(provider.serverReady).toBe(true);
+    expect(readDefault).toHaveBeenCalledTimes(1);
+
+    created.ydoc.getText("t").insert(0, "new");
+    await provider.saveToFirestore();
+    expect(write).toHaveBeenCalledTimes(1);
+    expect(firestoreDocs.get(TEST_PATH)?.[CONTENT_STORAGE_PATH_FIELD]).toBe(
+      OBJECT_PATH,
+    );
   });
 });
