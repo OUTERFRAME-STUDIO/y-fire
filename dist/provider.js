@@ -895,10 +895,8 @@ export class FireProvider extends ObservableV2 {
                 this.consoleHandler("triggering reconnect", this.uid);
                 // Soft reconnect: tear down mesh and instance only. Do NOT call destroy() so we keep
                 // doc update handler and trackData — Firestore writes and onSaving keep working when offline.
-                if (this.cacheTimeout)
-                    clearTimeout(this.cacheTimeout);
-                if (this.firestoreTimeout)
-                    clearTimeout(this.firestoreTimeout);
+                // Leave cacheTimeout and firestoreTimeout running: they carry local edits
+                // to Firestore, and nothing re-arms them until the next edit (DEV-1099).
                 if (this.unsubscribeMesh) {
                     this.unsubscribeMesh();
                     delete this.unsubscribeMesh;
