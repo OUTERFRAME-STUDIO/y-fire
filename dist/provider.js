@@ -16,7 +16,7 @@ import { WebRtc } from "./webrtc";
 import { createGraph } from "./graph";
 import { createPersistenceAdapter, decodeEpochMeta, encodeEpochMeta, persistenceMetaKey, } from "./persistence";
 import { EMPTY_YJS_UPDATE_MAX_BYTES, FIRESTORE_CONTENT_MAX_BYTES, contentSizeKind, } from "./firestore-limits";
-import { appendUpdate, DEFAULT_EPOCH_FIELD, DEFAULT_FOLD_BYTES_FRACTION, DEFAULT_FOLD_UPDATE_THRESHOLD, EpochMismatchError, foldUpdates, isAlreadyExistsError, listUpdates, readBytes, readSnapshotMeta, snapshotMetaFromFields, updateEpochMatches, updateIdFromAlreadyExistsError, updatesCollectionPath, writeSnapshot, stampSnapshotMeta, unionYjsBytes, } from "./append-store";
+import { appendUpdate, DEFAULT_EPOCH_FIELD, DEFAULT_FOLD_BYTES_FRACTION, DEFAULT_FOLD_UPDATE_THRESHOLD, EpochMismatchError, foldUpdates, isAlreadyExistsError, listUpdates, readBytes, readSnapshotMeta, snapshotMetaFromFields, updateEpochMatches, updateIdFromAlreadyExistsError, updatesCollectionPath, writeSnapshot, stampSnapshotMeta, storeLiftsContentCap, unionYjsBytes, } from "./append-store";
 import { enqueueTabFold } from "./fold-scheduler";
 import { mergeStateVectors, stateVectorCovers, stateVectorFromUpdate } from "./state-vector";
 import { addDeleteRanges, encodeDeltaWithDeleteRanges, subtractDeleteRanges, } from "./delete-set";
@@ -274,6 +274,8 @@ export class FireProvider extends ObservableV2 {
         this.foldAbortReported = false;
         this.updatesAccessDenied = false;
         this.updatesDeniedWarned = false;
+        /** The shard doc last seen names a Storage snapshot. */
+        this.snapshotInStore = false;
         this.snapshotHydrateGen = 0;
         this.ready = false;
         this.serverReady = false;
@@ -758,6 +760,7 @@ export class FireProvider extends ObservableV2 {
             var _a;
             if (this.snapshotStore) {
                 let stored = snapshotMetaFromFields(meta);
+                this.snapshotInStore = !!stored;
                 let defaultBytes;
                 // A shard can predate its store (DEV-353: `handle-registry` moved off
                 // inline `content`). With no Storage pointer that inline snapshot is
@@ -766,7 +769,12 @@ export class FireProvider extends ObservableV2 {
                 const inlineMeta = this.snapshotStore.inlineContent === "merge"
                     ? meta
                     : Object.assign(Object.assign({}, meta), { content: undefined });
-                if (!stored && !inlineMeta.content && this.snapshotStore.readDefault) {
+                // An overflow store (DEV-820) never probes: most of its shards are small
+                // and inline, and a missing object would cost every new one a request.
+                if (!stored &&
+                    !inlineMeta.content &&
+                    this.snapshotStore.storeFromBytes === undefined &&
+                    this.snapshotStore.readDefault) {
                     try {
                         const fallback = yield this.snapshotStore.readDefault({
                             epoch: meta.epoch,
@@ -1209,10 +1217,16 @@ export class FireProvider extends ObservableV2 {
             this.applyFoldSuccess(fold, listed);
             this.markDeletesPersisted(sentDeletes);
         });
+        /** The next snapshot write is measured against Firestore's `content` cap. */
+        this.writesInline = () => !this.snapshotStore ||
+            (this.snapshotStore.storeFromBytes !== undefined && !this.snapshotInStore);
+        /** An inline snapshot over the cap has nowhere to go. */
+        this.inlineCapIsFinal = () => this.writesInline() &&
+            !storeLiftsContentCap(this.snapshotStore, this.maxContentBytes);
         this.writeFirstSnapshot = (localUpdate) => __awaiter(this, void 0, void 0, function* () {
             const svAtEncode = Y.encodeStateVector(this.doc);
             const sentDeletes = this.snapshotUnpersistedDeletes();
-            if (!this.snapshotStore) {
+            if (this.inlineCapIsFinal()) {
                 const kind = contentSizeKind(localUpdate.byteLength, this.maxContentBytes);
                 if (kind === "abort") {
                     this.abortSize(localUpdate.byteLength, "y-fire: encoded content exceeds Firestore 1 MiB limit");
@@ -1278,10 +1292,10 @@ export class FireProvider extends ObservableV2 {
          * (DEV-137). An UndoManager keeps deleted items so it can restore them, so
          * a long editing session carries every pasted-then-deleted block in the full
          * encode. A fresh doc garbage-collects them on apply. Only paid when the raw
-         * encode is near the Firestore cap, and never for a snapshotStore shard.
+         * encode is near the Firestore cap, and never for a snapshot in the store.
          */
         this.collectFullState = (localUpdate) => {
-            if (this.snapshotStore ||
+            if (!this.writesInline() ||
                 contentSizeKind(localUpdate.byteLength, this.maxContentBytes) === "ok") {
                 return localUpdate;
             }
@@ -1392,7 +1406,7 @@ export class FireProvider extends ObservableV2 {
             // without deleted text the doc only keeps for undo (DEV-137).
             const localUpdate = this.collectFullState(this.encodeFullState());
             const sentDeletes = this.snapshotUnpersistedDeletes();
-            if (!this.snapshotStore &&
+            if (this.inlineCapIsFinal() &&
                 this.doc.gc &&
                 contentSizeKind(localUpdate.byteLength, this.maxContentBytes) === "abort") {
                 this.beginFoldBackoff();

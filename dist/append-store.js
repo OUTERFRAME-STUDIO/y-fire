@@ -21,6 +21,17 @@ export const CONTENT_RAW_BYTES_FIELD = "contentRawBytes";
 export const SNAPSHOT_BACKEND_STORAGE = "storage";
 export const DEFAULT_FOLD_UPDATE_THRESHOLD = 20;
 export const DEFAULT_FOLD_BYTES_FRACTION = 0.5;
+/** True when a snapshot of this size, with no Storage pointer yet, goes to the store. */
+export function snapshotGoesToStore(store, byteLength) {
+    if (!store)
+        return false;
+    return store.storeFromBytes === undefined || byteLength >= store.storeFromBytes;
+}
+/** An overflow store that takes a snapshot before `maxContentBytes` is passed. */
+export function storeLiftsContentCap(store, maxContentBytes) {
+    return (!!store &&
+        (store.storeFromBytes === undefined || store.storeFromBytes <= maxContentBytes));
+}
 /** Another writer moved the Storage pointer while this fold ran. */
 export class SnapshotPointerChangedError extends Error {
     constructor(documentPath) {
@@ -228,23 +239,28 @@ export function stampSnapshotMeta(opts) {
 }
 export function writeSnapshot(opts) {
     return __awaiter(this, void 0, void 0, function* () {
-        var _a;
-        const epochField = (_a = opts.epochField) !== null && _a !== void 0 ? _a : DEFAULT_EPOCH_FIELD;
+        var _a, _b;
+        var _c;
+        const epochField = (_c = opts.epochField) !== null && _c !== void 0 ? _c : DEFAULT_EPOCH_FIELD;
         const ref = doc(opts.db, opts.documentPath);
         let outcome = "written";
         let stored;
         let existingSv;
         let existingPath;
-        if (opts.snapshotStore) {
+        const useStore = snapshotGoesToStore(opts.snapshotStore, opts.content.byteLength);
+        let content = opts.content;
+        if (opts.snapshotStore && useStore) {
             // Peek first. Writing the store before this check clobbers an
             // Admin-packed blob when hasRemoteContent is still false (empty
             // first-write after a missing-path hydrate).
             let alreadyExists = false;
+            let epoch = 0;
             yield runTransaction(opts.db, (tx) => __awaiter(this, void 0, void 0, function* () {
                 const snap = yield tx.get(ref);
                 const data = snap.data();
                 assertExpectedShardEpoch(data, opts.expectedEpoch, epochField);
                 alreadyExists = hasExistingSnapshot(data);
+                epoch = shardEpoch(data, epochField);
                 if (alreadyExists) {
                     existingSv = snapshotSvFromShardData(data);
                     existingPath = storagePathFromShardData(data);
@@ -257,7 +273,15 @@ export function writeSnapshot(opts) {
                     contentStoragePath: existingPath,
                 };
             }
-            stored = yield opts.snapshotStore.write(opts.content);
+            if (opts.snapshotStore.storeFromBytes !== undefined) {
+                // Hydrate does not probe for an object a closed tab uploaded without
+                // committing the doc (DEV-1084), so union it here instead of
+                // conflicting with it on every save.
+                const orphan = yield (_b = (_a = opts.snapshotStore).readDefault) === null || _b === void 0 ? void 0 : _b.call(_a, { epoch });
+                if (orphan)
+                    content = unionYjsBytes([orphan.bytes, opts.content]);
+            }
+            stored = yield opts.snapshotStore.write(content);
         }
         yield runTransaction(opts.db, (tx) => __awaiter(this, void 0, void 0, function* () {
             const snap = yield tx.get(ref);
@@ -269,8 +293,8 @@ export function writeSnapshot(opts) {
                 existingPath = storagePathFromShardData(data);
                 return;
             }
-            if (opts.snapshotStore && stored) {
-                tx.set(ref, Object.assign(Object.assign({}, snapshotStoreDocFields(stored)), { [SNAPSHOT_SV_FIELD]: Bytes.fromUint8Array(Y.encodeStateVectorFromUpdate(opts.content)), updatedAt: serverTimestamp() }), { merge: true });
+            if (stored) {
+                tx.set(ref, Object.assign(Object.assign({}, snapshotStoreDocFields(stored)), { [SNAPSHOT_SV_FIELD]: Bytes.fromUint8Array(Y.encodeStateVectorFromUpdate(content)), updatedAt: serverTimestamp() }), { merge: true });
                 return;
             }
             tx.set(ref, Object.assign(Object.assign({}, opts.documentMapper(Bytes.fromUint8Array(opts.content))), { [SNAPSHOT_SV_FIELD]: Bytes.fromUint8Array(Y.encodeStateVectorFromUpdate(opts.content)), updatedAt: serverTimestamp() }), { merge: true });
@@ -285,21 +309,35 @@ export function foldUpdates(opts) {
         if (opts.listed.length === 0 && !opts.force)
             return { status: "empty" };
         const ref = doc(opts.db, opts.documentPath);
-        if (opts.snapshotStore) {
-            return foldUpdatesWithStore(opts, ref, opts.snapshotStore, epochField);
+        const store = opts.snapshotStore;
+        if (store && store.storeFromBytes === undefined) {
+            return foldUpdatesWithStore(opts, ref, store, epochField);
         }
         let result = { status: "empty" };
+        let toStore = false;
         yield runTransaction(opts.db, (tx) => __awaiter(this, void 0, void 0, function* () {
             const snap = yield tx.get(ref);
             const data = snap.data();
             assertExpectedShardEpoch(data, opts.expectedEpoch, epochField);
+            // A transaction can rerun: decide again from what it read this time.
+            toStore = !!store && !!storagePathFromShardData(data);
+            if (toStore)
+                return;
             const remote = readBytes(data === null || data === void 0 ? void 0 : data.content);
             const snapshot = unionYjsBytes([
                 remote,
                 ...opts.listed.map((u) => u.update),
                 opts.localUpdate,
             ]);
-            const kind = contentSizeKind(snapshot.byteLength, opts.maxContentBytes);
+            if (snapshotGoesToStore(store, snapshot.byteLength)) {
+                toStore = true;
+                return;
+            }
+            const sizeKind = contentSizeKind(snapshot.byteLength, opts.maxContentBytes);
+            // Nearing the cap is not a problem when the store takes over before it.
+            const kind = sizeKind === "warn" && storeLiftsContentCap(store, opts.maxContentBytes)
+                ? "ok"
+                : sizeKind;
             if (kind === "abort") {
                 result = { status: "abort", byteLength: snapshot.byteLength };
                 return;
@@ -315,6 +353,9 @@ export function foldUpdates(opts) {
                 kind,
             };
         }));
+        if (store && toStore) {
+            return foldUpdatesWithStore(opts, ref, store, epochField);
+        }
         return result;
     });
 }

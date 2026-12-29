@@ -40,7 +40,21 @@ export type SnapshotStore = {
      * read. Unset: inline `content` is ignored (stores that never had it).
      */
     inlineContent?: "merge";
+    /**
+     * Overflow store (DEV-820): the snapshot stays in inline `content` until its
+     * merged size reaches this many bytes, then moves to the store for good.
+     * Measured at write time on the union, so a jump past Firestore's cap goes
+     * straight to the store. `Infinity`: read and keep folding snapshots that are
+     * already in the store, never move one. Needs `inlineContent: "merge"`.
+     * Hydrate never probes `readDefault` for such a shard: with no pointer, the
+     * inline snapshot (or nothing) is the whole truth. Unset: always the store.
+     */
+    storeFromBytes?: number;
 };
+/** True when a snapshot of this size, with no Storage pointer yet, goes to the store. */
+export declare function snapshotGoesToStore(store: SnapshotStore | undefined, byteLength: number): boolean;
+/** An overflow store that takes a snapshot before `maxContentBytes` is passed. */
+export declare function storeLiftsContentCap(store: SnapshotStore | undefined, maxContentBytes: number): boolean;
 /** Another writer moved the Storage pointer while this fold ran. */
 export declare class SnapshotPointerChangedError extends Error {
     constructor(documentPath: string);
