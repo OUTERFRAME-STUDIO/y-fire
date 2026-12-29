@@ -53,7 +53,37 @@ export type SnapshotStore = {
    * read. Unset: inline `content` is ignored (stores that never had it).
    */
   inlineContent?: "merge";
+  /**
+   * Overflow store (DEV-820): the snapshot stays in inline `content` until its
+   * merged size reaches this many bytes, then moves to the store for good.
+   * Measured at write time on the union, so a jump past Firestore's cap goes
+   * straight to the store. `Infinity`: read and keep folding snapshots that are
+   * already in the store, never move one. Needs `inlineContent: "merge"`.
+   * Hydrate never probes `readDefault` for such a shard: with no pointer, the
+   * inline snapshot (or nothing) is the whole truth. Unset: always the store.
+   */
+  storeFromBytes?: number;
 };
+
+/** True when a snapshot of this size, with no Storage pointer yet, goes to the store. */
+export function snapshotGoesToStore(
+  store: SnapshotStore | undefined,
+  byteLength: number,
+): boolean {
+  if (!store) return false;
+  return store.storeFromBytes === undefined || byteLength >= store.storeFromBytes;
+}
+
+/** An overflow store that takes a snapshot before `maxContentBytes` is passed. */
+export function storeLiftsContentCap(
+  store: SnapshotStore | undefined,
+  maxContentBytes: number,
+): boolean {
+  return (
+    !!store &&
+    (store.storeFromBytes === undefined || store.storeFromBytes <= maxContentBytes)
+  );
+}
 
 /** Another writer moved the Storage pointer while this fold ran. */
 export class SnapshotPointerChangedError extends Error {
@@ -372,16 +402,23 @@ export async function writeSnapshot(opts: {
   let stored: SnapshotMeta | undefined;
   let existingSv: Uint8Array | undefined;
   let existingPath: string | undefined;
-  if (opts.snapshotStore) {
+  const useStore = snapshotGoesToStore(
+    opts.snapshotStore,
+    opts.content.byteLength,
+  );
+  let content = opts.content;
+  if (opts.snapshotStore && useStore) {
     // Peek first. Writing the store before this check clobbers an
     // Admin-packed blob when hasRemoteContent is still false (empty
     // first-write after a missing-path hydrate).
     let alreadyExists = false;
+    let epoch = 0;
     await runTransaction(opts.db, async (tx) => {
       const snap = await tx.get(ref);
       const data = snap.data() as Record<string, unknown> | undefined;
       assertExpectedShardEpoch(data, opts.expectedEpoch, epochField);
       alreadyExists = hasExistingSnapshot(data);
+      epoch = shardEpoch(data, epochField);
       if (alreadyExists) {
         existingSv = snapshotSvFromShardData(data);
         existingPath = storagePathFromShardData(data);
@@ -394,7 +431,14 @@ export async function writeSnapshot(opts: {
         contentStoragePath: existingPath,
       };
     }
-    stored = await opts.snapshotStore.write(opts.content);
+    if (opts.snapshotStore.storeFromBytes !== undefined) {
+      // Hydrate does not probe for an object a closed tab uploaded without
+      // committing the doc (DEV-1084), so union it here instead of
+      // conflicting with it on every save.
+      const orphan = await opts.snapshotStore.readDefault?.({ epoch });
+      if (orphan) content = unionYjsBytes([orphan.bytes, opts.content]);
+    }
+    stored = await opts.snapshotStore.write(content);
   }
   await runTransaction(opts.db, async (tx) => {
     const snap = await tx.get(ref);
@@ -406,13 +450,13 @@ export async function writeSnapshot(opts: {
       existingPath = storagePathFromShardData(data);
       return;
     }
-    if (opts.snapshotStore && stored) {
+    if (stored) {
       tx.set(
         ref,
         {
           ...snapshotStoreDocFields(stored),
           [SNAPSHOT_SV_FIELD]: Bytes.fromUint8Array(
-            Y.encodeStateVectorFromUpdate(opts.content),
+            Y.encodeStateVectorFromUpdate(content),
           ),
           updatedAt: serverTimestamp(),
         },
@@ -455,21 +499,35 @@ export async function foldUpdates(opts: {
   const epochField = opts.epochField ?? DEFAULT_EPOCH_FIELD;
   if (opts.listed.length === 0 && !opts.force) return { status: "empty" };
   const ref = doc(opts.db, opts.documentPath);
-  if (opts.snapshotStore) {
-    return foldUpdatesWithStore(opts, ref, opts.snapshotStore, epochField);
+  const store = opts.snapshotStore;
+  if (store && store.storeFromBytes === undefined) {
+    return foldUpdatesWithStore(opts, ref, store, epochField);
   }
   let result: FoldResult = { status: "empty" };
+  let toStore = false;
   await runTransaction(opts.db, async (tx) => {
     const snap = await tx.get(ref);
     const data = snap.data() as Record<string, unknown> | undefined;
     assertExpectedShardEpoch(data, opts.expectedEpoch, epochField);
+    // A transaction can rerun: decide again from what it read this time.
+    toStore = !!store && !!storagePathFromShardData(data);
+    if (toStore) return;
     const remote = readBytes(data?.content);
     const snapshot = unionYjsBytes([
       remote,
       ...opts.listed.map((u) => u.update),
       opts.localUpdate,
     ]);
-    const kind = contentSizeKind(snapshot.byteLength, opts.maxContentBytes);
+    if (snapshotGoesToStore(store, snapshot.byteLength)) {
+      toStore = true;
+      return;
+    }
+    const sizeKind = contentSizeKind(snapshot.byteLength, opts.maxContentBytes);
+    // Nearing the cap is not a problem when the store takes over before it.
+    const kind =
+      sizeKind === "warn" && storeLiftsContentCap(store, opts.maxContentBytes)
+        ? "ok"
+        : sizeKind;
     if (kind === "abort") {
       result = { status: "abort", byteLength: snapshot.byteLength };
       return;
@@ -500,6 +558,9 @@ export async function foldUpdates(opts: {
       kind,
     };
   });
+  if (store && toStore) {
+    return foldUpdatesWithStore(opts, ref, store, epochField);
+  }
   return result;
 }
 

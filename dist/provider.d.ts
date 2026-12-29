@@ -226,6 +226,8 @@ export declare class FireProvider extends ObservableV2<any> {
     private updatesDeniedWarned;
     private lastUpdatesSnapshot?;
     private snapshotStore?;
+    /** The shard doc last seen names a Storage snapshot. */
+    private snapshotInStore;
     private snapshotHydrateGen;
     get clientTimeOffset(): number;
     ready: boolean;
@@ -353,6 +355,10 @@ export declare class FireProvider extends ObservableV2<any> {
     private emitCompactRequired;
     private applyFoldSuccess;
     private writeForcedSnapshot;
+    /** The next snapshot write is measured against Firestore's `content` cap. */
+    private writesInline;
+    /** An inline snapshot over the cap has nowhere to go. */
+    private inlineCapIsFinal;
     private writeFirstSnapshot;
     /** Full-state encode, timed into {@link lastEncodeMs}. */
     private encodeFullState;
@@ -361,7 +367,7 @@ export declare class FireProvider extends ObservableV2<any> {
      * (DEV-137). An UndoManager keeps deleted items so it can restore them, so
      * a long editing session carries every pasted-then-deleted block in the full
      * encode. A fresh doc garbage-collects them on apply. Only paid when the raw
-     * encode is near the Firestore cap, and never for a snapshotStore shard.
+     * encode is near the Firestore cap, and never for a snapshot in the store.
      */
     private collectFullState;
     /** Returns true when the append landed and a fold may be due. */

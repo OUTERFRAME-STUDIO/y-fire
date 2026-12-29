@@ -31,6 +31,7 @@ import {
   SnapshotPointerChangedError,
   foldUpdates,
   readSnapshotMeta,
+  writeSnapshot,
   type SnapshotStore,
 } from "../append-store";
 import { FIRESTORE_CONTENT_MAX_BYTES } from "../firestore-limits";
@@ -42,6 +43,7 @@ const LARGE_PAYLOAD_CHARS = Math.floor(FIRESTORE_CONTENT_MAX_BYTES * 1.5);
 function createMemorySnapshotStore(opts?: {
   defaultPath?: string;
   inlineContent?: SnapshotStore["inlineContent"];
+  storeFromBytes?: number;
 }): {
   blobs: Map<string, Uint8Array>;
   store: SnapshotStore;
@@ -81,6 +83,9 @@ function createMemorySnapshotStore(opts?: {
   });
   const store: SnapshotStore = { write, read, readDefault };
   if (opts?.inlineContent) store.inlineContent = opts.inlineContent;
+  if (opts?.storeFromBytes !== undefined) {
+    store.storeFromBytes = opts.storeFromBytes;
+  }
   return { blobs, store, write, read, readDefault };
 }
 
@@ -868,5 +873,207 @@ describe("foldUpdates with a store over inline content (DEV-353)", () => {
     ).toEqual(replacedBytes);
     first.destroy();
     replaced.destroy();
+  });
+});
+
+describe("overflow store: inline until storeFromBytes (DEV-820)", () => {
+  const THRESHOLD = Math.floor(FIRESTORE_CONTENT_MAX_BYTES * 0.9);
+  let provider: FireProvider | undefined;
+
+  beforeEach(() => {
+    resetFirestoreMock();
+    resetIdbMock();
+    resetTabFoldScheduler();
+    vi.spyOn(console, "log").mockImplementation(() => {});
+    provider = undefined;
+  });
+
+  afterEach(async () => {
+    await whenTabFoldsIdle();
+    if (provider) {
+      await provider.kill();
+      provider = undefined;
+    }
+    vi.mocked(console.log).mockRestore();
+  });
+
+  function overflowStore(storeFromBytes = THRESHOLD) {
+    return createMemorySnapshotStore({ inlineContent: "merge", storeFromBytes });
+  }
+
+  function textUpdate(chars: number, fill = "x") {
+    const source = new Y.Doc();
+    source.getText("t").insert(0, fill.repeat(chars));
+    const update = Y.encodeStateAsUpdate(source);
+    source.destroy();
+    return update;
+  }
+
+  function fold(
+    store: SnapshotStore,
+    listed: Uint8Array[],
+    localUpdate: Uint8Array = new Uint8Array([0, 0]),
+  ) {
+    return foldUpdates({
+      db: {} as never,
+      documentPath: TEST_PATH,
+      listed: listed.map((update, i) => ({ id: `u${i}`, update, seq: i })),
+      localUpdate,
+      documentMapper: (content) => ({ content }),
+      maxContentBytes: FIRESTORE_CONTENT_MAX_BYTES,
+      snapshotStore: store,
+      expectedEpoch: 0,
+    });
+  }
+
+  function textLength(bytes: Uint8Array) {
+    const ydoc = new Y.Doc();
+    Y.applyUpdate(ydoc, bytes);
+    const { length } = ydoc.getText("t");
+    ydoc.destroy();
+    return length;
+  }
+
+  it("opens a new shard without a request to the store", async () => {
+    const { store, readDefault, read, write } = overflowStore();
+    const created = await createTestProvider({ snapshotStore: store });
+    provider = created.provider;
+    emitSnapshot(TEST_PATH, {
+      exists: () => false,
+      data: () => undefined,
+      metadata: { fromCache: false, hasPendingWrites: false },
+    });
+    emitUpdatesSnapshot(TEST_PATH, {
+      fromCache: false,
+      hasPendingWrites: false,
+    });
+    await flushMicrotasks();
+    created.ydoc.getText("t").insert(0, "small");
+    await provider.saveToFirestore();
+
+    expect(readDefault).not.toHaveBeenCalled();
+    expect(read).not.toHaveBeenCalled();
+    expect(write).not.toHaveBeenCalled();
+    expect(shardHasContentField(firestoreDocs.get(TEST_PATH))).toBe(true);
+  });
+
+  it("keeps a fold below the threshold inline, with no size-warn above 70%", async () => {
+    const { store, write } = overflowStore();
+    const result = await fold(store, [
+      textUpdate(Math.floor(FIRESTORE_CONTENT_MAX_BYTES * 0.8)),
+    ]);
+
+    expect(result).toMatchObject({ status: "ok", kind: "ok" });
+    expect(write).not.toHaveBeenCalled();
+    expect(shardHasContentField(firestoreDocs.get(TEST_PATH))).toBe(true);
+  });
+
+  it("moves to the store when the union reaches the threshold", async () => {
+    const { store, blobs } = overflowStore();
+    seedFirestoreContent(TEST_PATH, textUpdate(600_000, "a"));
+    const result = await fold(store, [textUpdate(400_000, "b")]);
+
+    expect(result.status).toBe("ok");
+    const saved = firestoreDocs.get(TEST_PATH);
+    expect(saved?.[CONTENT_STORAGE_PATH_FIELD]).toBe("snap/1");
+    expect(shardHasContentField(saved)).toBe(false);
+    expect(textLength(blobs.get("snap/1")!)).toBe(1_000_000);
+  });
+
+  it("takes a union past the 1 MiB cap in one step", async () => {
+    const { store, blobs } = overflowStore();
+    seedFirestoreContent(TEST_PATH, textUpdate(600_000, "a"));
+    const result = await fold(store, [
+      textUpdate(700_000, "b"),
+      textUpdate(700_000, "c"),
+    ]);
+
+    expect(result.status).toBe("ok");
+    expect(textLength(blobs.get("snap/1")!)).toBe(2_000_000);
+  });
+
+  it("stays in the store once moved, however small", async () => {
+    const { store, write } = overflowStore();
+    const meta = await store.write(textUpdate(10));
+    seedStorageShard(TEST_PATH, meta);
+    const result = await fold(store, [textUpdate(5)]);
+
+    expect(result.status).toBe("ok");
+    expect(write).toHaveBeenCalledTimes(2);
+    expect(shardHasContentField(firestoreDocs.get(TEST_PATH))).toBe(false);
+  });
+
+  it("Infinity never moves a shard but still folds a moved one", async () => {
+    const { store, write } = overflowStore(Infinity);
+    const over = await fold(store, [textUpdate(LARGE_PAYLOAD_CHARS)]);
+    expect(over.status).toBe("abort");
+    expect(write).not.toHaveBeenCalled();
+    const warned = await fold(store, [
+      textUpdate(Math.floor(FIRESTORE_CONTENT_MAX_BYTES * 0.8)),
+    ]);
+    expect(warned).toMatchObject({ status: "ok", kind: "warn" });
+
+    seedStorageShard(TEST_PATH, await store.write(textUpdate(10)));
+    const moved = await fold(store, [textUpdate(LARGE_PAYLOAD_CHARS)]);
+    expect(moved.status).toBe("ok");
+    expect(shardHasContentField(firestoreDocs.get(TEST_PATH))).toBe(false);
+  });
+
+  it("a first write past the threshold goes to the store and keeps an orphan object", async () => {
+    const { store, blobs } = createMemorySnapshotStore({
+      defaultPath: "snap/orphan",
+      inlineContent: "merge",
+      storeFromBytes: THRESHOLD,
+    });
+    blobs.set("snap/orphan", textUpdate(7, "o"));
+    const result = await writeSnapshot({
+      db: {} as never,
+      documentPath: TEST_PATH,
+      content: textUpdate(LARGE_PAYLOAD_CHARS),
+      documentMapper: (content) => ({ content }),
+      snapshotStore: store,
+      expectedEpoch: 0,
+    });
+
+    expect(result.outcome).toBe("written");
+    const saved = firestoreDocs.get(TEST_PATH);
+    expect(shardHasContentField(saved)).toBe(false);
+    const path = saved?.[CONTENT_STORAGE_PATH_FIELD] as string;
+    expect(textLength(blobs.get(path)!)).toBe(LARGE_PAYLOAD_CHARS + 7);
+  });
+
+  it("a stuck shard (inline plus updates over the cap) recovers on the next fold", async () => {
+    const { store, blobs } = overflowStore();
+    const base = new Y.Doc();
+    base.getText("t").insert(0, "a".repeat(900_000));
+    const sv = Y.encodeStateVector(base);
+    seedFirestoreShard(TEST_PATH, Y.encodeStateAsUpdate(base), { snapshotSV: sv });
+    base.getText("t").insert(0, "b".repeat(900_000));
+    seedFirestoreUpdate(TEST_PATH, "u1", Y.encodeStateAsUpdate(base, sv), {
+      seq: 1,
+    });
+    const onSaveError = vi.fn();
+    const created = await createTestProvider(
+      { snapshotStore: store, foldUpdateThreshold: 2 },
+      { reset: false },
+    );
+    provider = created.provider;
+    provider.onSaveError = onSaveError;
+    emitServerStorageSnapshot(TEST_PATH);
+    await waitUntil(
+      () => created.ydoc.getText("t").length === 1_800_000,
+      "inline + wal hydrate",
+    );
+    created.ydoc.getText("t").insert(0, "!");
+    await provider.saveToFirestore();
+    await whenTabFoldsIdle();
+
+    expect(onSaveError).not.toHaveBeenCalled();
+    const saved = firestoreDocs.get(TEST_PATH);
+    expect(shardHasContentField(saved)).toBe(false);
+    expect(firestoreCollections.get(updatesPath(TEST_PATH))?.size ?? 0).toBe(0);
+    const path = saved?.[CONTENT_STORAGE_PATH_FIELD] as string;
+    expect(textLength(blobs.get(path)!)).toBe(1_800_001);
+    base.destroy();
   });
 });
